@@ -41,11 +41,102 @@ function badge(label, tone, symbol) {
   return '<span class="badge tone-' + tone + '">' + (symbol ? icon(symbol) : "") + escapeHtml(label) + '</span>';
 }
 
+// Online checks run after unlocking; results live only in memory and are cleared when the vault locks.
+const breachChecks = new Map(); // account id -> { hash, host, pwned: number|null, leaks: [], error }
+const leaksByHost = new Map();
+let checkSession = 0;
+// Official 2FA settings pages, matched by the saved site's host.
+const twoFactorPages = [
+  [["google.com", "gmail.com", "youtube.com"], "https://myaccount.google.com/signinoptions/twosv"],
+  [["facebook.com"], "https://accountscenter.facebook.com/password_and_security/two_factor"],
+  [["instagram.com"], "https://accountscenter.instagram.com/password_and_security/two_factor"],
+  [["microsoft.com", "outlook.com", "live.com", "office.com"], "https://account.microsoft.com/security"],
+  [["github.com"], "https://github.com/settings/security"],
+  [["x.com", "twitter.com"], "https://x.com/settings/account/login_verification"]
+];
+
+function hostOf(domain) {
+  const raw = String(domain || "").trim();
+  if (!raw) return "";
+  try {
+    const host = new URL(raw.includes("://") ? raw : "https://" + raw).hostname.toLowerCase().replace(/^www\./, "");
+    return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(host) ? host : "";
+  } catch {
+    return "";
+  }
+}
+
+function twoFactorPage(account) {
+  const host = hostOf(account.domain);
+  const match = twoFactorPages.find(([hosts]) => hosts.some(item => host === item || host.endsWith("." + item)));
+  return match ? match[1] : "";
+}
+
+async function sha1Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+// k-anonymity: only the first 5 characters of the SHA-1 hash leave the device.
+async function pwnedCount(hash) {
+  const response = await fetch("https://api.pwnedpasswords.com/range/" + hash.slice(0, 5), { headers: { "Add-Padding": "true" } });
+  if (!response.ok) throw new Error("Pwned Passwords " + response.status);
+  for (const line of (await response.text()).split("\n")) {
+    const [suffix, count] = line.trim().split(":");
+    if (suffix === hash.slice(5)) return Number(count) || 0;
+  }
+  return 0;
+}
+
+// Public breach notices for one site, from Have I Been Pwned; only the host name is sent.
+async function siteLeaks(host) {
+  if (!leaksByHost.has(host)) {
+    leaksByHost.set(host, fetch("https://haveibeenpwned.com/api/v3/breaches?domain=" + encodeURIComponent(host))
+      .then(response => {
+        if (!response.ok) throw new Error("Have I Been Pwned " + response.status);
+        return response.json();
+      })
+      .then(list => (Array.isArray(list) ? list : [])
+        .filter(item => item && !item.IsSpamList && !item.IsFabricated && typeof item.Title === "string")
+        .map(item => ({ title: item.Title, date: String(item.BreachDate || "").split("-").reverse().join("/"), count: Number(item.PwnCount) || 0, name: String(item.Name || "") })))
+      .catch(error => {
+        leaksByHost.delete(host);
+        throw error;
+      }));
+  }
+  return leaksByHost.get(host);
+}
+
+async function refreshChecks() {
+  if (typeof fetch !== "function" || !hasOpenVault()) return;
+  const session = checkSession;
+  for (const account of accounts.slice()) {
+    const hash = await sha1Hex(account.password);
+    const host = hostOf(account.domain);
+    const previous = breachChecks.get(account.id);
+    if (previous && previous.hash === hash && previous.host === host && !previous.error) continue;
+    const result = { hash, host, pwned: null, leaks: [], error: false };
+    try {
+      result.pwned = await pwnedCount(hash);
+      if (host) result.leaks = await siteLeaks(host);
+    } catch {
+      result.error = true;
+    }
+    if (session !== checkSession) return;
+    breachChecks.set(account.id, result);
+    renderAll();
+  }
+}
+
 function accountStatus(account) {
   const reusedWith = accounts.filter(item => item.id !== account.id && item.password === account.password);
-  const weak = [...account.password].length < 6;
+  const weak = [...account.password].length < 8;
   const unrecognized = Boolean(account.loginHistory?.some(entry => entry.unrecognized));
-  return { reusedWith, weak, unrecognized, needsReview: unrecognized || weak || reusedWith.length > 0 || account.twoFactor !== "enabled" };
+  const check = breachChecks.get(account.id);
+  const breached = Boolean(check?.pwned);
+  const leaks = check?.leaks || [];
+  return { reusedWith, weak, unrecognized, breached, leaks, check,
+    needsReview: unrecognized || weak || breached || leaks.length > 0 || reusedWith.length > 0 || account.twoFactor !== "enabled" };
 }
 
 function serviceMark(account) {
@@ -109,6 +200,7 @@ function accountRow(account, label, action = "detail") {
   const { needsReview, unrecognized } = accountStatus(account);
   let status;
   if (unrecognized) status = badge("Đăng nhập cần xác minh", "risk");
+  else if (label === "Tin rò rỉ" || label === "Mật khẩu đã bị lộ") status = badge(label, "risk");
   else if (action === "history") status = badge("Xem lịch sử", "info");
   else status = badge(label || (needsReview ? "Cần kiểm tra" : "Đạt yêu cầu"), needsReview ? "warn" : "ok");
   return `
@@ -190,8 +282,9 @@ function renderHealth() {
   const checks = [
     ["Lịch sử đăng nhập", "Chọn tài khoản để xem thời gian, thiết bị và địa điểm đăng nhập.", "history", accounts, "history"],
     ["Mật khẩu dùng lại", "Dùng mật khẩu riêng cho từng tài khoản.", "refresh", accounts.filter(a => accountStatus(a).reusedWith.length)],
-    ["Mật khẩu ngắn", "Những mật khẩu trong danh sách này có dưới 6 ký tự.", "lock", accounts.filter(a => accountStatus(a).weak)],
-    ["Xác thực hai yếu tố", "Bật bước xác minh thứ hai ở dịch vụ rồi cập nhật trạng thái trong kho.", "shield", accounts.filter(a => a.twoFactor !== "enabled")]
+    ["Mật khẩu ngắn", "Những mật khẩu trong danh sách này có dưới 8 ký tự.", "lock", accounts.filter(a => accountStatus(a).weak)],
+    ["Mật khẩu đã bị lộ", "Mật khẩu từng xuất hiện trong dữ liệu bị lộ, theo Pwned Passwords.", "alert", accounts.filter(a => accountStatus(a).breached)],
+    ["Xác thực hai yếu tố", "Tài khoản chưa xác minh được 2FA. Mở chi tiết tài khoản để vào trang cài đặt của dịch vụ.", "shield", accounts.filter(a => a.twoFactor !== "enabled")]
   ];
   root.innerHTML = checks.map(([title, description, symbol, records, action]) => `
     <details class="panel" data-check="${symbol}" ${expanded.has(symbol) ? "open" : ""}>
@@ -205,14 +298,21 @@ function renderHealth() {
 
 function renderAlerts() {
   const warnings = [];
+  const news = [];
   for (const account of accounts) {
-    const { weak, reusedWith, unrecognized } = accountStatus(account);
-    if (weak || reusedWith.length || unrecognized) {
-      const label = weak && reusedWith.length ? "Ngắn và dùng lại" : weak ? "Mật khẩu ngắn" : "Dùng lại mật khẩu";
+    const { weak, reusedWith, unrecognized, breached, leaks } = accountStatus(account);
+    for (const leak of leaks) {
+      news.push(`<div class="leak-news"><strong>${icon("alert")} Tin rò rỉ: ${escapeHtml(leak.title)}</strong>
+        <p>${escapeHtml(leak.title)} bị lộ dữ liệu ngày ${escapeHtml(leak.date)}, ảnh hưởng ${leak.count.toLocaleString("vi-VN")} tài khoản. Nếu chưa đổi mật khẩu ${escapeHtml(account.name)} từ sau ngày này, hãy đổi ngay.</p>
+        <small>Nguồn: <a href="https://haveibeenpwned.com/Breach/${encodeURIComponent(leak.name)}" target="_blank" rel="noopener noreferrer">Have I Been Pwned</a></small></div>`);
+    }
+    if (leaks.length || breached || weak || reusedWith.length || unrecognized) {
+      const label = leaks.length ? "Tin rò rỉ" : breached ? "Mật khẩu đã bị lộ"
+        : weak && reusedWith.length ? "Ngắn và dùng lại" : weak ? "Mật khẩu ngắn" : "Dùng lại mật khẩu";
       warnings.push(accountRow(account, label, unrecognized ? "history" : "detail"));
     }
   }
-  select("#alerts-content").innerHTML = '<div class="panel">' + (warnings.length ? warnings.join("")
+  select("#alerts-content").innerHTML = '<div class="panel">' + (warnings.length ? news.join("") + warnings.join("")
     : !accounts.length ? vaultPlaceholder()
     : emptyState("shield", "Chưa có cảnh báo", "Dữ liệu đã lưu hiện không có mục cần cảnh báo.")) + '</div>';
   const counter = select("[data-unread]");
@@ -284,7 +384,7 @@ function openAccess(addAfterUnlock) {
       <p class="form-help">${create
         ? "Đặt mật khẩu chính để mã hóa kho trên trình duyệt này. Hãy ghi nhớ mật khẩu vì CredBox không thể cấp lại."
         : "Nhập mật khẩu chính để mở kho đã lưu trong trình duyệt này."}</p>
-      <label class="form-field"><span>Mật khẩu chính</span><input name="passphrase" type="password" autocomplete="${create ? "new-password" : "current-password"}" ${create ? 'minlength="6" placeholder="Ít nhất 6 ký tự"' : ""} required></label>
+      <label class="form-field"><span>Mật khẩu chính</span><input name="passphrase" type="password" autocomplete="${create ? "new-password" : "current-password"}" ${create ? 'minlength="8" placeholder="Ít nhất 8 ký tự"' : ""} required></label>
       ${create ? '<label class="form-field"><span>Nhập lại mật khẩu chính</span><input name="confirmation" type="password" autocomplete="new-password" required></label>' : ""}
       <p class="form-error" role="alert"></p>
       <div class="actions"><button type="submit" class="btn btn--primary">${create ? "Tạo kho" : "Mở khóa"}</button></div>
@@ -294,15 +394,12 @@ function openAccess(addAfterUnlock) {
 
 function showAccountForm(account) {
   state.detailId = account?.id || null;
-  const options = Object.entries(twoFactorLabels).map(([value, label]) =>
-    `<option value="${value}" ${account?.twoFactor === value ? "selected" : ""}>${label}</option>`).join("");
   openDialog(account ? "Sửa tài khoản" : "Thêm tài khoản", `
     <form class="dialog-form" id="account-form" autocomplete="off">
       <label class="form-field"><span>Tên dịch vụ</span><input name="name" maxlength="160" value="${escapeHtml(account?.name || "")}" required></label>
       <label class="form-field"><span>Trang web (không bắt buộc)</span><input name="domain" maxlength="2048" value="${escapeHtml(account?.domain || "")}" inputmode="url"></label>
       <label class="form-field"><span>Tên đăng nhập hoặc email</span><input name="user" maxlength="320" value="${escapeHtml(account?.user || "")}" required></label>
       <label class="form-field"><span>${account ? "Mật khẩu mới (nếu cần đổi)" : "Mật khẩu"}</span><input name="password" autocomplete="new-password" type="password" ${account ? "" : "required"}></label>
-      <label class="form-field"><span>Xác thực hai yếu tố (2FA)</span><select name="twoFactor">${options}</select></label>
       <p class="form-error" role="alert"></p>
       <div class="actions"><button type="submit" class="btn btn--primary">Lưu tài khoản</button><button type="button" class="btn btn--secondary" data-action="close">Hủy</button></div>
     </form>`);
@@ -351,9 +448,15 @@ function showDetail(id) {
       </span></div>
     </div>
     <div class="detail-checks">
-      <div><span>Độ dài mật khẩu</span>${info.weak ? badge("Dưới 6 ký tự", "warn") : badge("Từ 6 ký tự", "ok")}</div>
+      <div><span>Độ dài mật khẩu</span>${info.weak ? badge("Dưới 8 ký tự", "warn") : badge("Từ 8 ký tự", "ok")}</div>
       <div><span>Mật khẩu dùng lại</span>${usedBy ? badge("Trùng với " + usedBy, "warn") : badge("Không trùng trong kho", "ok")}</div>
       <div><span>Xác thực hai yếu tố</span>${badge(twoFactorLabels[account.twoFactor], account.twoFactor === "enabled" ? "ok" : "warn")}</div>
+      <div><span>Dữ liệu bị lộ</span>${!info.check ? badge("Đang kiểm tra", "info")
+        : info.check.error ? badge("Chưa kiểm tra được", "warn")
+        : info.breached ? badge("Xuất hiện " + info.check.pwned.toLocaleString("vi-VN") + " lần trong dữ liệu bị lộ", "risk")
+        : badge("Chưa thấy trong dữ liệu bị lộ", "ok")}</div>
+      ${info.leaks.length ? `<div><span>Tin rò rỉ</span>${badge(info.leaks.map(leak => leak.title + " (" + leak.date + ")").join(", "), "risk")}</div>` : ""}
+      ${account.twoFactor !== "enabled" && twoFactorPage(account) ? `<a class="text-link" href="${twoFactorPage(account)}" target="_blank" rel="noopener noreferrer">Mở trang cài đặt 2FA của ${escapeHtml(account.name)} ${icon("chevron")}</a>` : ""}
     </div>
     <div class="actions"><button class="btn btn--primary" type="button" data-action="history">Lịch sử đăng nhập</button>
       <button class="btn btn--secondary" type="button" data-action="edit">Sửa tài khoản</button>
@@ -362,6 +465,8 @@ function showDetail(id) {
 
 function clearSession() {
   select("#notice").textContent = "";
+  checkSession++;
+  breachChecks.clear();
   vaultKey = null;
   vaultSalt = null;
   accounts.length = 0;
@@ -387,7 +492,7 @@ async function submitAccess(form) {
   const previous = snapshot;
   let session;
   if (form.elements.confirmation) {
-    if ([...passphrase].length < 6) throw new Error("Mật khẩu chính cần ít nhất 6 ký tự.");
+    if ([...passphrase].length < 8) throw new Error("Mật khẩu chính cần ít nhất 8 ký tự.");
     if (passphrase !== form.elements.confirmation.value) throw new Error("Hai lần nhập mật khẩu chính chưa khớp.");
     if (previous !== null) throw new Error("Kho đã được tạo ở thẻ khác. Mở khóa để tiếp tục.");
     const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -404,6 +509,7 @@ async function submitAccess(form) {
   vaultSalt = session.salt;
   accounts.splice(0, accounts.length, ...session.records);
   renderAll();
+  refreshChecks();
   if (form.dataset.next === "add") showAccountForm();
   else dialog.close();
 }
@@ -422,7 +528,7 @@ async function submitAccount(form) {
       id: current?.id || crypto.randomUUID(),
       name: fields.get("name").trim(), domain: fields.get("domain").trim(),
       user: fields.get("user").trim(), password: fields.get("password") || current?.password,
-      twoFactor: fields.get("twoFactor")
+      twoFactor: current?.twoFactor || "unknown" // shortcut: chưa có nguồn thật để biết 2FA, nối vào đây khi có
     };
     if (!record.name || !record.user || !record.password || !Object.hasOwn(twoFactorLabels, record.twoFactor)) {
       throw new Error("Điền tên dịch vụ, tên đăng nhập và mật khẩu để lưu.");
@@ -437,6 +543,7 @@ async function submitAccount(form) {
   select("#vault-search").value = "";
   select("#vault-filter").value = "all";
   renderAll();
+  refreshChecks();
   dialog.close();
   if (savedId) location.hash = "kho-tai-khoan";
   announce(savedId ? "Đã lưu tài khoản vào kho." : "Đã xóa tài khoản khỏi kho.");

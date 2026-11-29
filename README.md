@@ -4,14 +4,23 @@ CredBox là kho tài khoản cá nhân của Nhóm 5 · VKU. Trang **Tổng quan
 
 ## Sử dụng
 
-1. Chọn **Thêm tài khoản** rồi tạo mật khẩu chính có ít nhất 6 ký tự để mở kho. Hãy giữ mật khẩu chính ở nơi an toàn vì ứng dụng không có chức năng khôi phục.
+1. Chọn **Thêm tài khoản** rồi tạo mật khẩu chính có ít nhất 8 ký tự để mở kho. Hãy giữ mật khẩu chính ở nơi an toàn vì ứng dụng không có chức năng khôi phục.
 2. Nhập thông tin đăng nhập của dịch vụ và lưu. Vào **Kho tài khoản** để tìm, xem hoặc chỉnh sửa thông tin đã lưu.
-3. Vào **Kiểm tra bảo mật** để xem mật khẩu dưới 6 ký tự, mật khẩu trùng giữa các tài khoản và trạng thái xác thực hai yếu tố. Bạn tự cập nhật trạng thái này sau khi kiểm tra ở dịch vụ.
+3. Vào **Kiểm tra bảo mật** để xem mật khẩu dưới 8 ký tự, mật khẩu trùng giữa các tài khoản, mật khẩu đã bị lộ và trạng thái xác thực hai yếu tố. Trạng thái 2FA hiện luôn là "Chưa xác minh" vì chưa có nguồn dữ liệu thật; với Google, Facebook, Instagram, Microsoft, GitHub và X, phần chi tiết tài khoản có liên kết tới trang cài đặt 2FA chính thức.
 4. Chọn một tài khoản rồi mở **Lịch sử đăng nhập** để xem các phiên đã lưu của tài khoản đó.
-5. Trong **Cảnh báo**, chọn tài khoản có lần đăng nhập cần xác minh để xem chi tiết.
+5. Trong **Cảnh báo**, xem tin rò rỉ của các dịch vụ đã lưu và chọn tài khoản cần xử lý để xem chi tiết.
 6. Chọn **Khóa kho** khi dùng xong. Khi tải lại trang, nhập mật khẩu chính để mở kho.
 
 Dữ liệu được mã hóa và lưu riêng trong trình duyệt tại địa chỉ web bạn đang sử dụng. Xóa dữ liệu của trang sẽ xóa cả kho. Trình duyệt khác, thiết bị khác hoặc địa chỉ web khác có kho riêng.
+
+### Kiểm tra trực tuyến
+
+Sau khi mở khóa kho, CredBox gửi hai loại yêu cầu ra ngoài:
+
+- Tới [Pwned Passwords](https://haveibeenpwned.com/API/v3#PwnedPasswords): chỉ 5 ký tự đầu của mã băm SHA-1 của từng mật khẩu, không gửi mật khẩu.
+- Tới [Have I Been Pwned](https://haveibeenpwned.com/API/v3#BreachesForDomain): tên miền của các dịch vụ đã lưu, để lấy danh sách sự cố rò rỉ đã công bố.
+
+Kết quả chỉ nằm trong bộ nhớ và bị xóa khi khóa kho. Nếu không có mạng, phần chi tiết tài khoản ghi “Chưa kiểm tra được”.
 
 ## Mở trên máy bằng Arch Linux
 
